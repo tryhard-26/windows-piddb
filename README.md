@@ -31,7 +31,15 @@ vol -p ./plugins -f capture.elf windows.piddb.PiDDB
 # JSON or CSV output
 vol -p ./plugins -f capture.elf -r json windows.piddb.PiDDB > piddb.json
 vol -p ./plugins -f capture.elf -r csv  windows.piddb.PiDDB > piddb.csv
+
+# Faster triage: skip the windows.modscan cross-view (~2x faster on Win10 22H2)
+vol -p ./plugins -f capture.elf windows.piddb.PiDDB --no-modscan
+
+# Table and list walk only, no physical-memory carving
+vol -p ./plugins -f capture.elf windows.piddb.PiDDB --no-carve
 ```
+
+`--no-modscan` drops the `in modscan` observation and no longer excludes modscan-only names from `CARVED-NAME`, so keep the default for final reporting.
 
 ## Example Output
 
@@ -52,9 +60,9 @@ snEiYvRwXsrhiBpzwmJRdZvr  N/A                               N/A         CARVED-N
 | `DriverName` | String from `PiDDBCacheEntry.DriverName` (`UNICODE_STRING`). |
 | `TimeDateStamp` | PE COFF image link timestamp (UTC and hex), not runtime load time. |
 | `LoadStatus` | `NTSTATUS` value stored in `PiDDBCacheEntry.LoadStatus`. |
-| `EvidenceSource` | `IN-TREE` (AVL table), `CARVED-ORPHAN` (pointer-anchored full struct outside tree), or `CARVED-NAME` (residual `'Pp  '` `DriverName.Buffer` string, `TimeDateStamp`/`LoadStatus` `N/A`). |
+| `EvidenceSource` | `IN-TREE` (AVL table), `LIST-ONLY` (reachable from `nt!PiDDBCacheList` but unlinked from the AVL tree, i.e. a partial cleanup), `CARVED-ORPHAN` (pointer-anchored full struct outside tree), or `CARVED-NAME` (residual `'Pp  '` `DriverName.Buffer` string, `TimeDateStamp`/`LoadStatus` `N/A`). |
 | `CrossRefObservations` | Presence in `windows.modules`, `windows.modscan`, `windows.unloadedmodules`, or `in neither`. |
-| `Notes` | Node address, symbol resolution method (`ISF_SYMBOL` / `AVL_HEURISTIC`), tree coverage, and pool metadata (`pool_tag`, `block_size`, `pool_type`, `state`). |
+| `Notes` | Node address, symbol resolution method (`ISF_SYMBOL` / `AVL_HEURISTIC`), tree coverage, `unlinked from PiDDBCacheList` for tree nodes missing from the list, and pool metadata (`pool_tag`, `block_size`, `pool_type`, `state`). |
 
 ## Supported Platforms & Limitations
 

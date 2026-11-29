@@ -26,7 +26,8 @@ def test_cli_help_and_json_support():
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
-    assert "--carve-orphans" in proc.stdout
+    assert "--no-carve" in proc.stdout
+    assert "--no-modscan" in proc.stdout
 
 
 def test_cross_ref_formatting():

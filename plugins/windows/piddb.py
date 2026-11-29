@@ -210,7 +210,9 @@ def _resolve_piddb_table(
 
 
 def _collect_cross_views(
-    context: interfaces.context.ContextInterface, kernel_module_name: str
+    context: interfaces.context.ContextInterface,
+    kernel_module_name: str,
+    use_modscan: bool = True,
 ) -> Tuple[Set[str], Set[str], Set[str]]:
     """Collect normalized driver names from Modules, ModScan, and UnloadedModules."""
     loaded: Set[str] = set()
@@ -223,7 +225,7 @@ def _collect_cross_views(
             continue
 
     scanned: Set[str] = set()
-    for mod in modscan.ModScan.scan_modules(context, kernel_module_name):
+    for mod in modscan.ModScan.scan_modules(context, kernel_module_name) if use_modscan else ():
         try:
             n = _norm_name(mod.BaseDllName.get_string())
             if n:
@@ -289,10 +291,17 @@ class PiDDB(interfaces.plugins.PluginInterface):
                 component=unloadedmodules.UnloadedModules,
                 version=(2, 0, 0),
             ),
+            # vol maps BooleanRequirement to store_true, so toggles must default to False.
             requirements.BooleanRequirement(
-                name="carve-orphans",
-                description="Scan physical memory for freed/reallocated PiDDBCacheEntry orphans",
-                default=True,
+                name="no-carve",
+                description="Skip the physical-memory scan for erased PiDDBCacheEntry artifacts",
+                default=False,
+                optional=True,
+            ),
+            requirements.BooleanRequirement(
+                name="no-modscan",
+                description="Skip the windows.modscan cross-view (most of the runtime on Win10+)",
+                default=False,
                 optional=True,
             ),
         ]
@@ -423,14 +432,36 @@ class PiDDB(interfaces.plugins.PluginInterface):
             unreadable_nodes,
         )
 
-        loaded, scanned, unloaded = _collect_cross_views(self.context, kernel_name)
+        # PiDDBCacheList links the same nodes as the AVL tree; a loader that cleans only
+        # one structure leaves the entry reachable from the other.
+        list_nodes: Set[int] = set()
+        if list_va:
+            curr = _read_u64(vlayer, list_va)
+            while curr and curr >= kstart and curr != list_va and len(list_nodes) < MAX_PIDDB_NODES:
+                node = curr - ENTRY_LIST_OFF
+                if node in list_nodes:
+                    break
+                list_nodes.add(node)
+                curr = _read_u64(vlayer, curr)
+            vollog.info(
+                "PiDDBCacheList @ 0x%x: %d nodes, %d list-only, %d tree-only",
+                list_va,
+                len(list_nodes),
+                len(list_nodes - avl_nodes),
+                len(avl_nodes - list_nodes),
+            )
+
+        loaded, scanned, unloaded = _collect_cross_views(
+            self.context, kernel_name, not self.config.get("no-modscan", False)
+        )
         active_pairs: Set[Tuple[str, int]] = set()
         anchor_vas: Set[int] = set()
         if list_va:
             anchor_vas.add(list_va)
 
-        for node in sorted(avl_nodes):
-            if not list_va:
+        for node in sorted(avl_nodes | list_nodes):
+            in_tree = node in avl_nodes
+            if in_tree and not list_va:
                 anchor_vas.add(node + ENTRY_LIST_OFF)
             dname, ok = _read_unicode_string(vlayer, node + ENTRY_DRIVER_NAME_OFF, kstart)
             ts = _read_u32(vlayer, node + ENTRY_TIMESTAMP_OFF) or 0
@@ -439,19 +470,21 @@ class PiDDB(interfaces.plugins.PluginInterface):
                 active_pairs.add((dname, ts))
             cross_ref = _format_cross_ref(dname or "", loaded, scanned, unloaded)
             note = f"node=0x{node:x}; method={method}; coverage={len(avl_nodes)}/{expected}"
+            if list_va and node not in list_nodes:
+                note += "; unlinked from PiDDBCacheList"
             yield (
                 0,
                 (
                     dname or renderers.UnparsableValue(),
                     _format_ts(ts),
                     format_hints.Hex(status),
-                    "IN-TREE",
+                    "IN-TREE" if in_tree else "LIST-ONLY",
                     cross_ref,
                     note,
                 ),
             )
 
-        if self.config.get("carve-orphans", True):
+        if not self.config.get("no-carve", False):
             phys_name = vlayer.config.get("memory_layer")
             if phys_name and phys_name in self.context.layers:
                 phys_layer = self.context.layers[phys_name]
