@@ -11,7 +11,8 @@ import volatility3.plugins
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PLUGINS_DIR = ROOT / "plugins"
-VOL_BIN = "/Users/tryhard/VolatlityContests/BYOVDHunter/.venv/bin/vol"
+# The vol entry point installed alongside the interpreter running pytest.
+VOL_BIN = str(pathlib.Path(sys.executable).with_name("vol"))
 
 if str(PLUGINS_DIR) not in volatility3.plugins.__path__:
     volatility3.plugins.__path__.insert(0, str(PLUGINS_DIR))

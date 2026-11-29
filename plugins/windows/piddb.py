@@ -173,7 +173,7 @@ def _resolve_piddb_table(
         lfanew = struct.unpack_from("<I", dos, 0x3C)[0]
         nt_hdr = _safe_read(layer, nt_base + lfanew, 0x18)
         if nt_hdr and nt_hdr[:4] == b"PE\x00\x00":
-            num_sec, _, _, opt_sz, _ = struct.unpack_from("<HHIII", nt_hdr, 6)
+            num_sec = struct.unpack_from("<H", nt_hdr, 6)[0]
             opt_sz = struct.unpack_from("<H", nt_hdr, 20)[0]
             sec_blob = _safe_read(layer, nt_base + lfanew + 24 + opt_sz, min(num_sec, 64) * 40)
             if sec_blob:
@@ -191,6 +191,10 @@ def _resolve_piddb_table(
                             continue
                         for c_off in range(0, len(chunk) - 0x68, 8):
                             cand = nt_base + vaddr + pos + c_off
+                            # BalancedRoot.Parent points at the table itself; check the
+                            # chunk bytes first so only real candidates hit the layer.
+                            if struct.unpack_from("<Q", chunk, c_off)[0] != cand:
+                                continue
                             if not _is_valid_avl_table(layer, cand, nt_base, nt_end):
                                 continue
                             child = _read_u64(layer, cand + AVL_BALANCED_ROOT_OFF + LINKS_RIGHT_OFF)
