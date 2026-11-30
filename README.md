@@ -81,6 +81,16 @@ snEiYvRwXsrhiBpzwmJRdZvr  N/A                               N/A         CARVED-N
 - **List cross-check**: `PiDDBCacheList` and the AVL tree held exactly the same nodes on all 15 captures, so `LIST-ONLY` rows and `unlinked from PiDDBCacheList` notes never fired; unmodified `kdmapper` cleans both structures, so this check targets loaders that clean only one.
 - **Zeroing loaders**: Loaders that zero `PiDDBCacheEntry.List` and `DriverName` before calling `RtlDeleteElementGenericTableAvl` cannot be recovered by pointer-anchored carving.
 
+## Dataset
+
+All 15 evaluation captures are public as a single archive, [`memory_capture.7z`](https://drive.google.com/file/d/1NSqqvJxW8iWogmdeUuwmXN9dV-4Dow7i/view?usp=sharing) (12.7 GB, SHA-256 `de6fdfe6c741a9819d07a4b532eda06274bd0f55a8a368a38798e1b6873867ba`). Inside, `win10/` holds the eight Windows 10 22H2 captures and `win11/` the seven Windows 11 26H2 captures, each as an individually 7z-compressed ELF64 core dump (`a_t0.elf.7z`, `d_t0.elf.7z`, ...). Each folder also has a `metadata.md` with per-capture timings and SHA-256 hashes; the archive additionally holds the capture log and the Win11 command screenshots. To reproduce a result, extract one capture and point `-f` at it:
+
+```bash
+7z x memory_capture.7z
+7z x win10/d_t0.elf.7z
+vol -p ./plugins -f d_t0.elf windows.piddb.PiDDB
+```
+
 ## Tests
 
 ```bash
