@@ -39,6 +39,7 @@ ENTRY_NODE_SIZE = 0x58
 
 MAX_PIDDB_NODES = 16384
 PP_NAME_TAG = b"Pp  "
+MMLD_TAG = b"MmLd"  # _LDR_DATA_TABLE_ENTRY pool tag, as used by windows.modscan
 _PP_IDENT_RE = re.compile(r"^[A-Za-z0-9_.-]{4,64}$")
 _PP_EXT_RE = re.compile(r"\.(?:sys|dll)", re.IGNORECASE)
 
@@ -209,29 +210,28 @@ def _resolve_piddb_table(
     return None, None, "NOT_FOUND"
 
 
-def _collect_cross_views(
-    context: interfaces.context.ContextInterface,
-    kernel_module_name: str,
-    use_modscan: bool = True,
-) -> Tuple[Set[str], Set[str], Set[str]]:
-    """Collect normalized driver names from Modules, ModScan, and UnloadedModules."""
-    loaded: Set[str] = set()
-    for mod in modules.Modules.list_modules(context, kernel_module_name):
+def _module_names(mods: Iterable[interfaces.objects.ObjectInterface]) -> Set[str]:
+    names: Set[str] = set()
+    for mod in mods:
         try:
             n = _norm_name(mod.BaseDllName.get_string())
             if n:
-                loaded.add(n)
+                names.add(n)
         except (exceptions.InvalidAddressException, ValueError):
             continue
+    return names
 
-    scanned: Set[str] = set()
-    for mod in modscan.ModScan.scan_modules(context, kernel_module_name) if use_modscan else ():
-        try:
-            n = _norm_name(mod.BaseDllName.get_string())
-            if n:
-                scanned.add(n)
-        except (exceptions.InvalidAddressException, ValueError):
-            continue
+
+def _modscan_names(context: interfaces.context.ContextInterface, kernel_module_name: str) -> Set[str]:
+    """windows.modscan names; fallback when no physical layer is available for the MmLd pass."""
+    return _module_names(modscan.ModScan.scan_modules(context, kernel_module_name))
+
+
+def _collect_cross_views(
+    context: interfaces.context.ContextInterface, kernel_module_name: str
+) -> Tuple[Set[str], Set[str]]:
+    """Collect normalized driver names from Modules and UnloadedModules."""
+    loaded = _module_names(modules.Modules.list_modules(context, kernel_module_name))
 
     unloaded: Set[str] = set()
     ntkrnl = context.modules[kernel_module_name]
@@ -249,7 +249,7 @@ def _collect_cross_views(
         except Exception as exc:
             vollog.debug("UnloadedModules cross-view skipped: %s", exc)
 
-    return loaded, scanned, unloaded
+    return loaded, unloaded
 
 
 def _format_cross_ref(name: str, loaded: Set[str], scanned: Set[str], unloaded: Set[str]) -> str:
@@ -267,7 +267,7 @@ def _format_cross_ref(name: str, loaded: Set[str], scanned: Set[str], unloaded: 
 
 
 class PiDDB(interfaces.plugins.PluginInterface):
-    """Parses nt!PiDDBCacheTable and carves pointer-anchored orphan PiDDBCacheEntry allocations."""
+    """Walks nt!PiDDBCacheTable and PiDDBCacheList and carves erased PiDDBCacheEntry artifacts."""
 
     _required_framework_version = (2, 0, 0)
     _version = (1, 0, 0)
@@ -300,31 +300,61 @@ class PiDDB(interfaces.plugins.PluginInterface):
             ),
             requirements.BooleanRequirement(
                 name="no-modscan",
-                description="Skip the windows.modscan cross-view (most of the runtime on Win10+)",
+                description="Skip the MmLd module pool-scan cross-view",
                 default=False,
                 optional=True,
             ),
         ]
 
-    def _carve_orphans(
+    def _scan_physical(
         self,
         vlayer: interfaces.layers.DataLayerInterface,
         phys_layer: interfaces.layers.DataLayerInterface,
         kstart: int,
         anchor_vas: Set[int],
         active_pairs: Set[Tuple[str, int]],
-        known_names: Set[str],
-    ) -> Iterable[Tuple[str, Optional[int], Optional[int], str, str]]:
-        """Yield (driver_name, timestamp, load_status, note, evidence_source) for carved non-tree artifacts."""
-        patterns = [struct.pack("<Q", va) for va in anchor_vas]
-        patterns.append(PP_NAME_TAG)
-        scanner = scanners.MultiStringScanner(patterns)
+        carve: bool,
+        ldr_name_off: Optional[int],
+    ) -> Tuple[List[Tuple[str, int, int, str]], Dict[str, Tuple[int, str, int, int]], Set[str]]:
+        """Single physical pass returning (orphans, 'Pp  ' name candidates, MmLd module names).
+
+        Orphans are (driver_name, timestamp, load_status, note) full PiDDBCacheEntry records.
+        MmLd names replace windows.modscan, which walks the whole kernel virtual space on
+        Win10+ and dominated runtime; it is only collected when ldr_name_off is given.
+        """
+        patterns: List[bytes] = []
+        if carve:
+            patterns += [struct.pack("<Q", va) for va in anchor_vas]
+            patterns.append(PP_NAME_TAG)
+        if ldr_name_off is not None:
+            patterns.append(MMLD_TAG)
+
+        orphans: List[Tuple[str, int, int, str]] = []
+        pp_candidates: Dict[str, Tuple[int, str, int, int]] = {}
+        mmld_names: Set[str] = set()
+        if not patterns:
+            return orphans, pp_candidates, mmld_names
 
         seen_phys: Set[int] = set()
-        carved_norm_names: Set[str] = set()
-        pp_candidates: Dict[str, Tuple[int, str, int, int]] = {}
+        for off, pat in phys_layer.scan(self.context, scanners.MultiStringScanner(patterns)):
+            if pat == MMLD_TAG:
+                if off < 4 or off % 16 != 4:
+                    continue
+                hdr = _safe_read(phys_layer, off - 4, 4)
+                # Same constraint as windows.modscan: BlockSize*16 >= 76, NonPaged (even) or free (0)
+                if not hdr or hdr[2] * 16 < 76 or hdr[3] % 2:
+                    continue
+                raw = _safe_read(phys_layer, off - 4 + 0x10 + ldr_name_off, 16)
+                if not raw:
+                    continue
+                length, _ml, _pad, buf = struct.unpack("<HHIQ", raw)
+                data = _safe_read(vlayer, buf, length) if 0 < length <= 512 else None
+                if data:
+                    n = _norm_name(data.decode("utf-16-le", errors="replace"))
+                    if n:
+                        mmld_names.add(n)
+                continue
 
-        for off, pat in phys_layer.scan(self.context, scanner):
             if pat == PP_NAME_TAG:
                 if off < 4 or off % 16 != 4:
                     continue
@@ -343,7 +373,7 @@ class PiDDB(interfaces.plugins.PluginInterface):
                 if not s:
                     continue
                 norm = _norm_name(s)
-                if norm and norm not in known_names and norm not in pp_candidates:
+                if norm and norm not in pp_candidates:
                     pp_candidates[norm] = (hdr_phys, s, bsz_blocks * 16, ptype)
                 continue
 
@@ -371,7 +401,6 @@ class PiDDB(interfaces.plugins.PluginInterface):
                 if not s or (s, ts) in active_pairs:
                     continue
                 seen_phys.add(node_phys)
-                carved_norm_names.add(_norm_name(s))
                 tag = hdr[4:8].decode("ascii", errors="replace")
                 bsz = hdr[2] * 16
                 ptype = hdr[3]
@@ -380,22 +409,17 @@ class PiDDB(interfaces.plugins.PluginInterface):
                     f"confidence=HIGH; state={alloc_state}; phys=0x{node_phys:x}; "
                     f"pool_tag={tag!r}; block_size={bsz}; pool_type=0x{ptype:02x}"
                 )
-                yield s, ts, status, note, "CARVED-ORPHAN"
+                orphans.append((s, ts, status, note))
 
-        for norm, (hdr_phys, s, bsz, ptype) in pp_candidates.items():
-            if norm in carved_norm_names:
-                continue
-            note = (
-                f"confidence=MEDIUM; artifact=DriverName.Buffer; phys=0x{hdr_phys:x}; "
-                f"pool_tag='Pp  '; block_size={bsz}; pool_type=0x{ptype:02x}"
-            )
-            yield s, None, None, note, "CARVED-NAME"
+        return orphans, pp_candidates, mmld_names
 
     def _generator(self) -> Generator[Tuple[int, tuple], None, None]:
         kernel_name = self.config["kernel"]
         ntkrnl = self.context.modules[kernel_name]
         vlayer = self.context.layers[ntkrnl.layer_name]
         kstart = modules.Modules.get_kernel_space_start(self.context, kernel_name)
+        carve = not self.config.get("no-carve", False)
+        use_modscan = not self.config.get("no-modscan", False)
 
         table_va, list_va, method = _resolve_piddb_table(self.context, kernel_name)
         if table_va is None:
@@ -451,14 +475,9 @@ class PiDDB(interfaces.plugins.PluginInterface):
                 len(avl_nodes - list_nodes),
             )
 
-        loaded, scanned, unloaded = _collect_cross_views(
-            self.context, kernel_name, not self.config.get("no-modscan", False)
-        )
         active_pairs: Set[Tuple[str, int]] = set()
-        anchor_vas: Set[int] = set()
-        if list_va:
-            anchor_vas.add(list_va)
-
+        anchor_vas: Set[int] = {list_va} if list_va else set()
+        live_rows = []
         for node in sorted(avl_nodes | list_nodes):
             in_tree = node in avl_nodes
             if in_tree and not list_va:
@@ -468,44 +487,81 @@ class PiDDB(interfaces.plugins.PluginInterface):
             status = _read_u32(vlayer, node + ENTRY_LOAD_STATUS_OFF) or 0
             if ok and dname:
                 active_pairs.add((dname, ts))
-            cross_ref = _format_cross_ref(dname or "", loaded, scanned, unloaded)
             note = f"node=0x{node:x}; method={method}; coverage={len(avl_nodes)}/{expected}"
             if list_va and node not in list_nodes:
                 note += "; unlinked from PiDDBCacheList"
+            live_rows.append((dname, ts, status, "IN-TREE" if in_tree else "LIST-ONLY", note))
+
+        phys_name = vlayer.config.get("memory_layer")
+        phys_layer = self.context.layers[phys_name] if phys_name in self.context.layers else None
+        ldr_name_off = None
+        if use_modscan and phys_layer is not None:
+            ldr_name_off = ntkrnl.get_type("_LDR_DATA_TABLE_ENTRY").relative_child_offset(
+                "BaseDllName"
+            )
+
+        orphans: List[Tuple[str, int, int, str]] = []
+        pp_candidates: Dict[str, Tuple[int, str, int, int]] = {}
+        scanned: Set[str] = set()
+        if phys_layer is not None:
+            orphans, pp_candidates, scanned = self._scan_physical(
+                vlayer, phys_layer, kstart, anchor_vas, active_pairs, carve, ldr_name_off
+            )
+        if use_modscan and ldr_name_off is None:
+            scanned = _modscan_names(self.context, kernel_name)
+        loaded, unloaded = _collect_cross_views(self.context, kernel_name)
+
+        for dname, ts, status, esrc, note in live_rows:
             yield (
                 0,
                 (
                     dname or renderers.UnparsableValue(),
                     _format_ts(ts),
                     format_hints.Hex(status),
-                    "IN-TREE" if in_tree else "LIST-ONLY",
-                    cross_ref,
+                    esrc,
+                    _format_cross_ref(dname or "", loaded, scanned, unloaded),
                     note,
                 ),
             )
 
-        if not self.config.get("no-carve", False):
-            phys_name = vlayer.config.get("memory_layer")
-            if phys_name and phys_name in self.context.layers:
-                phys_layer = self.context.layers[phys_name]
-                known_names = {_norm_name(n) for n, _ in active_pairs} | loaded | scanned | unloaded
-                for cname, cts, cstatus, cnote, esrc in self._carve_orphans(
-                    vlayer, phys_layer, kstart, anchor_vas, active_pairs, known_names
-                ):
-                    cross_ref = _format_cross_ref(cname, loaded, scanned, unloaded)
-                    ts_val = _format_ts(cts) if cts is not None else renderers.NotApplicableValue()
-                    st_val = format_hints.Hex(cstatus) if cstatus is not None else renderers.NotApplicableValue()
-                    yield (
-                        0,
-                        (
-                            cname,
-                            ts_val,
-                            st_val,
-                            esrc,
-                            cross_ref,
-                            cnote,
-                        ),
-                    )
+        for cname, cts, cstatus, cnote in orphans:
+            yield (
+                0,
+                (
+                    cname,
+                    _format_ts(cts),
+                    format_hints.Hex(cstatus),
+                    "CARVED-ORPHAN",
+                    _format_cross_ref(cname, loaded, scanned, unloaded),
+                    cnote,
+                ),
+            )
+
+        known_names = (
+            {_norm_name(n) for n, _ in active_pairs}
+            | {_norm_name(o[0]) for o in orphans}
+            | loaded
+            | scanned
+            | unloaded
+        )
+        for norm, (hdr_phys, s, bsz, ptype) in pp_candidates.items():
+            if norm in known_names:
+                continue
+            note = (
+                f"confidence=MEDIUM; artifact=DriverName.Buffer; phys=0x{hdr_phys:x}; "
+                f"pool_tag='Pp  '; block_size={bsz}; pool_type=0x{ptype:02x}"
+            )
+            yield (
+                0,
+                (
+                    s,
+                    renderers.NotApplicableValue(),
+                    renderers.NotApplicableValue(),
+                    "CARVED-NAME",
+                    _format_cross_ref(s, loaded, scanned, unloaded),
+                    note,
+                ),
+            )
 
     def run(self) -> renderers.TreeGrid:
         return renderers.TreeGrid(
