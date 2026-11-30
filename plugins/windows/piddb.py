@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import json
 import logging
 import ntpath
 import re
@@ -124,6 +125,48 @@ def _format_ts(ts: int) -> str:
         return f"{dt.strftime('%Y-%m-%d %H:%M:%S')} UTC (0x{ts:08x})"
     except (OSError, OverflowError, ValueError):
         return f"0x{ts:08x}"
+
+
+# LOLDrivers stores CreationTimestamp as local wall-clock time (iqvw64e.sys, PE 0x5284eac3 =
+# 15:22:43 UTC, is listed as 10:22:43), so a match needs identical minutes and seconds at a
+# whole-hour offset of up to +/-14 h. Filenames are not matched: inbox drivers such as afd.sys
+# and csc.sys appear in LOLDrivers and would flag every clean capture.
+LOL_MAX_TZ_HOURS = 14
+
+
+def _load_loldrivers(path: str) -> Dict[int, Set[str]]:
+    """Map LOLDrivers drivers.json CreationTimestamp (read as a UTC epoch) to driver filenames."""
+    with open(path, encoding="utf-8") as fh:
+        entries = json.load(fh)
+    table: Dict[int, Set[str]] = {}
+    for entry in entries:
+        for sample in entry.get("KnownVulnerableSamples") or []:
+            ev = sample.get("ResearchEvidence") or sample
+            created = ev.get("CreationTimestamp")
+            fname = ev.get("Filename") or ev.get("OriginalFilename")
+            if not (created and fname):
+                continue
+            try:
+                dt = datetime.datetime.strptime(created, "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                continue
+            epoch = int(dt.replace(tzinfo=datetime.timezone.utc).timestamp())
+            table.setdefault(epoch, set()).add(fname.strip().lower())
+    return table
+
+
+def _loldrivers_note(ts: Optional[int], table: Dict[int, Set[str]]) -> str:
+    """Return a Notes suffix naming the known vulnerable driver whose build timestamp matches ts."""
+    if not ts or not table:
+        return ""
+    for hours in sorted(range(-LOL_MAX_TZ_HOURS, LOL_MAX_TZ_HOURS + 1), key=abs):
+        names = table.get(ts + hours * 3600)
+        if names:
+            return (
+                f"; loldrivers={'/'.join(sorted(names)[:3])} "
+                f"(TimeDateStamp match, dataset offset {hours:+d}h)"
+            )
+    return ""
 
 
 def _is_valid_avl_table(
@@ -304,6 +347,13 @@ class PiDDB(interfaces.plugins.PluginInterface):
                 default=False,
                 optional=True,
             ),
+            requirements.StringRequirement(
+                name="loldrivers",
+                description="Path to LOLDrivers drivers.json; flag entries whose TimeDateStamp "
+                "matches a known vulnerable driver",
+                default=None,
+                optional=True,
+            ),
         ]
 
     def _scan_physical(
@@ -420,6 +470,8 @@ class PiDDB(interfaces.plugins.PluginInterface):
         kstart = modules.Modules.get_kernel_space_start(self.context, kernel_name)
         carve = not self.config.get("no-carve", False)
         use_modscan = not self.config.get("no-modscan", False)
+        lol_path = self.config.get("loldrivers")
+        lol_table = _load_loldrivers(lol_path) if lol_path else {}
 
         table_va, list_va, method = _resolve_piddb_table(self.context, kernel_name)
         if table_va is None:
@@ -490,6 +542,7 @@ class PiDDB(interfaces.plugins.PluginInterface):
             note = f"node=0x{node:x}; method={method}; coverage={len(avl_nodes)}/{expected}"
             if list_va and node not in list_nodes:
                 note += "; unlinked from PiDDBCacheList"
+            note += _loldrivers_note(ts, lol_table)
             live_rows.append((dname, ts, status, "IN-TREE" if in_tree else "LIST-ONLY", note))
 
         phys_name = vlayer.config.get("memory_layer")
@@ -533,7 +586,7 @@ class PiDDB(interfaces.plugins.PluginInterface):
                     format_hints.Hex(cstatus),
                     "CARVED-ORPHAN",
                     _format_cross_ref(cname, loaded, scanned, unloaded),
-                    cnote,
+                    cnote + _loldrivers_note(cts, lol_table),
                 ),
             )
 

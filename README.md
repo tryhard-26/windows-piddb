@@ -34,6 +34,10 @@ vol -p ./plugins -f capture.elf windows.piddb.PiDDB
 vol -p ./plugins -f capture.elf -r json windows.piddb.PiDDB > piddb.json
 vol -p ./plugins -f capture.elf -r csv  windows.piddb.PiDDB > piddb.csv
 
+# Name the vulnerable driver behind randomized entries via LOLDrivers
+curl -sSLo drivers.json https://www.loldrivers.io/api/drivers.json
+vol -p ./plugins -f capture.elf windows.piddb.PiDDB --loldrivers drivers.json
+
 # Table and list walk with module cross-views only, no PiDDB carving
 vol -p ./plugins -f capture.elf windows.piddb.PiDDB --no-carve
 
@@ -42,6 +46,10 @@ vol -p ./plugins -f capture.elf windows.piddb.PiDDB --no-carve --no-modscan
 ```
 
 `--no-modscan` also stops excluding pool-scan-only module names from `CARVED-NAME`, so keep the default for final reporting. When no physical layer is available the plugin falls back to `windows.modscan` itself for the module cross-view.
+
+### Identifying the vulnerable driver (`--loldrivers`)
+
+`kdmapper` registers its helper under a random name, but `PiDDBCacheEntry.TimeDateStamp` is the PE build timestamp of the vulnerable driver it actually loaded. With `--loldrivers`, every row with a timestamp (live or `CARVED-ORPHAN`) is compared against the `CreationTimestamp` of each known vulnerable sample in the [LOLDrivers](https://www.loldrivers.io) dataset, and a hit is appended to `Notes`, for example `loldrivers=iqvw64.sys/iqvw64e.sys (TimeDateStamp match, dataset offset -5h)`. LOLDrivers records that field in local wall-clock time (`iqvw64e.sys`, PE `0x5284eac3` = 15:22:43 UTC, is listed as 10:22:43), so a match requires identical minutes and seconds at a whole-hour offset of up to ±14 h, and the offset is reported. Filenames are deliberately not matched, because inbox drivers such as `afd.sys`, `csc.sys` and `usbxhci.sys` appear in LOLDrivers and would flag every clean capture. On the 15 evaluation captures this flagged exactly the erased `kdmapper` entry on Win10 `d_t0` and `d_t2m` and nothing else; `CARVED-NAME` rows carry no timestamp and so cannot be matched.
 
 ## Example Output
 
@@ -64,7 +72,7 @@ snEiYvRwXsrhiBpzwmJRdZvr  N/A                               N/A         CARVED-N
 | `LoadStatus` | `NTSTATUS` value stored in `PiDDBCacheEntry.LoadStatus`. |
 | `EvidenceSource` | `IN-TREE` (AVL table), `LIST-ONLY` (reachable from `nt!PiDDBCacheList` but unlinked from the AVL tree, i.e. a partial cleanup), `CARVED-ORPHAN` (pointer-anchored full struct outside tree), or `CARVED-NAME` (residual `'Pp  '` `DriverName.Buffer` string, `TimeDateStamp`/`LoadStatus` `N/A`). |
 | `CrossRefObservations` | Presence in `windows.modules` (`in loaded modules`), the `MmLd` module pool scan (`in modscan`), `windows.unloadedmodules` (`in unloaded view`), or `in neither`. |
-| `Notes` | Node address, symbol resolution method (`ISF_SYMBOL` / `AVL_HEURISTIC`), tree coverage, `unlinked from PiDDBCacheList` for tree nodes missing from the list, and pool metadata (`pool_tag`, `block_size`, `pool_type`, `state`). |
+| `Notes` | Node address, symbol resolution method (`ISF_SYMBOL` / `AVL_HEURISTIC`), tree coverage, `unlinked from PiDDBCacheList` for tree nodes missing from the list, `loldrivers=...` timestamp matches when `--loldrivers` is given, and pool metadata (`pool_tag`, `block_size`, `pool_type`, `state`). |
 
 ## Supported Platforms & Limitations
 
@@ -79,6 +87,8 @@ snEiYvRwXsrhiBpzwmJRdZvr  N/A                               N/A         CARVED-N
 pytest -v tests/
 ```
 
+Besides CLI discovery and helper checks, `test_scan_physical_synthetic_pool` builds a fake physical page containing an `FMdh`-reused erased entry, a stale copy of a live entry, a leaked `'Pp  '` name buffer, a non-paged `'Pp  '` decoy, and non-paged and paged `MmLd` module entries, then asserts that the single physical pass returns exactly the orphan, the name and the non-paged module. `test_loldrivers_timestamp_match` covers the time-zone-tolerant LOLDrivers lookup. Neither needs a memory image.
+
 ## References
 
 1. Volatility Foundation, *Volatility 3 Framework*, https://github.com/volatilityfoundation/volatility3
@@ -87,3 +97,4 @@ pytest -v tests/
 4. Shh0ya, *Windows Kernel Driver Mapping & PiDDBCacheTable Analysis*, https://shhoya.github.io/windows_kdmap.html
 5. Ocean Anti-Cheat, *Driver Mapping: Injecting Code into Kernel Mode*, https://anticheat.ac/blog/mappeddrivers
 6. Microsoft Corporation, *Microsoft Public Symbol Server (`ntkrnlmp.pdb`)*, https://msdl.microsoft.com/download/symbols
+7. MagicSword, *LOLDrivers: Living Off The Land Drivers*, https://www.loldrivers.io
